@@ -148,20 +148,25 @@ fn whole(p: &Path, size: u64, done: &AtomicU64) -> io::Result<Hash> {
     Ok(*h.finalize().as_bytes())
 }
 
-/// Hash every item and split into groups of equal size and hash.
-fn split(items: Vec<Item>, unreadable: &AtomicU64, hash: impl Fn(&Item) -> io::Result<Hash> + Sync) -> Vec<Vec<Item>> {
+/// Hash every item and split into groups of equal disk, size and hash.
+fn split(
+    items: Vec<Item>,
+    disk: &(dyn Fn(&Item) -> u64 + Sync),
+    unreadable: &AtomicU64,
+    hash: impl Fn(&Item) -> io::Result<Hash> + Sync,
+) -> Vec<Vec<Item>> {
     let hashed: Vec<_> = items
         .into_par_iter()
         .with_max_len(1)
         .filter_map(|it| match hash(&it) {
-            Ok(h) => Some(((it.stamp.size, h), it)),
+            Ok(h) => Some(((disk(&it), it.stamp.size, h), it)),
             Err(_) => {
                 unreadable.fetch_add(1, Ordering::Relaxed);
                 None
             }
         })
         .collect();
-    let mut map: HashMap<(u64, Hash), Vec<Item>> = HashMap::new();
+    let mut map: HashMap<(u64, u64, Hash), Vec<Item>> = HashMap::new();
     for (k, it) in hashed {
         map.entry(k).or_default().push(it);
     }
@@ -174,9 +179,23 @@ pub struct Found {
     pub groups: Vec<Vec<Item>>,
     pub unreadable: u64,
     pub cloud: u64,
+    /// Files on disks that `usable` turned down.
+    pub unusable: u64,
 }
 
-pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String) + Sync)) -> Found {
+/// `usable`, if given, is asked once per disk (with a file on it) whether the
+/// disk is of use; then files are compared only with others on the same disk.
+pub fn find(
+    paths: Vec<PathBuf>,
+    quick: bool,
+    cloud: bool,
+    mut usable: Option<&mut dyn FnMut(u64, &Path) -> bool>,
+    say: &(dyn Fn(String) + Sync),
+) -> Found {
+    let per_disk = usable.is_some();
+    let disk = |it: &Item| if per_disk { it.stamp.dev } else { 0 };
+    let mut disks: HashMap<u64, bool> = HashMap::new();
+    let mut unusable = 0;
     let mut skipped_cloud = 0;
     let unreadable = AtomicU64::new(0);
 
@@ -184,6 +203,12 @@ pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String)
     let metas: Vec<_> = paths.into_par_iter().filter_map(|p| meta(&p).map(|m| (p, m))).collect();
     let mut files: HashMap<(u64, u64), Item> = HashMap::new();
     for (p, m) in metas {
+        if let Some(ask) = usable.as_mut()
+            && !*disks.entry(m.stamp.dev).or_insert_with(|| ask(m.stamp.dev, &p))
+        {
+            unusable += 1;
+            continue;
+        }
         if m.cloud && !cloud {
             skipped_cloud += 1;
             continue;
@@ -194,11 +219,11 @@ pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String)
             .paths
             .push(p);
     }
-    let mut count: HashMap<u64, u32> = HashMap::new();
+    let mut count: HashMap<(u64, u64), u32> = HashMap::new();
     for it in files.values() {
-        *count.entry(it.stamp.size).or_default() += 1;
+        *count.entry((disk(it), it.stamp.size)).or_default() += 1;
     }
-    let mut items: Vec<Item> = files.into_values().filter(|it| count[&it.stamp.size] > 1).collect();
+    let mut items: Vec<Item> = files.into_values().filter(|it| count[&(disk(it), it.stamp.size)] > 1).collect();
     for it in &mut items {
         it.paths.sort();
     }
@@ -206,7 +231,7 @@ pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String)
     items.par_sort_by(|a, b| a.paths[0].cmp(&b.paths[0]));
 
     say(format!("Comparing samples of {} files that share a size...", items.len()));
-    let groups = split(items, &unreadable, |it| sample(&it.paths[0], it.stamp.size));
+    let groups = split(items, &disk, &unreadable, |it| sample(&it.paths[0], it.stamp.size));
 
     let (mut done, check): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| quick || g[0].stamp.size <= SMALL);
     if !check.is_empty() {
@@ -216,7 +241,7 @@ pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String)
         say(format!("Reading {} likely duplicates in full ({})...", items.len(), crate::human(total)));
         let read = AtomicU64::new(0);
         let last = AtomicU64::new(0);
-        done.extend(split(items, &unreadable, |it| {
+        done.extend(split(items, &disk, &unreadable, |it| {
             let h = whole(&it.paths[0], it.stamp.size, &read);
             let r = read.load(Ordering::Relaxed);
             let step = (total / 20).max(1 << 30);
@@ -235,5 +260,5 @@ pub fn find(paths: Vec<PathBuf>, quick: bool, cloud: bool, say: &(dyn Fn(String)
         let w = |g: &Vec<Item>| g[0].stamp.size * (g.len() as u64 - 1);
         w(b).cmp(&w(a)).then_with(|| a[0].paths[0].cmp(&b[0].paths[0]))
     });
-    Found { groups: done, unreadable: unreadable.into_inner(), cloud: skipped_cloud }
+    Found { groups: done, unreadable: unreadable.into_inner(), cloud: skipped_cloud, unusable }
 }

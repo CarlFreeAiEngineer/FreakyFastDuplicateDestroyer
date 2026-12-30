@@ -1,9 +1,10 @@
 //! F2D2, the Freaky Fast Duplicate Destroyer: finds files with the same content and moves
-//! the extra copies to the Trash. Without `--go` it changes nothing.
+//! the extra copies to the Trash, or makes them share their space. Without `--go` it changes nothing.
 
 mod filter;
 mod find;
 mod keep;
+mod link;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -17,13 +18,13 @@ mod windows;
 use clap::Parser;
 use filter::{Filter, Kind, parse_size};
 use find::Item;
-use keep::Rule;
+use keep::{Place, Rule};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trash::Gone;
 
-/// Finds duplicate files, and moves the extra copies to the Trash.
+/// Finds duplicate files, and moves the extra copies to the Trash or makes them share their space.
 ///
 /// Without --go it only lists what it found and what it would do.
 #[derive(Parser)]
@@ -60,6 +61,21 @@ struct Args {
     /// Copies in this folder always stay, and copies elsewhere go (can be repeated)
     #[arg(short, long, value_name = "FOLDER")]
     keep_in: Vec<PathBuf>,
+
+    /// Copies in this folder go if there is a copy elsewhere (can be repeated)
+    ///
+    /// A plain name, such as .kitchensync or Backups, means every folder with
+    /// that name. Write ./NAME for one folder here.
+    #[arg(long, value_name = "FOLDER")]
+    delete_in: Vec<PathBuf>,
+
+    /// Delete nothing: make the copies on each disk share one piece of space
+    ///
+    /// Every file stays where it is. Copies become clones where the disk can
+    /// do it (changing one leaves the others alone), otherwise hard links
+    /// (one file with several names: changing one changes all).
+    #[arg(short, long, conflicts_with_all = ["delete", "keep_in", "delete_in", "quick"])]
+    link: bool,
 
     /// Really do it
     #[arg(long)]
@@ -132,15 +148,20 @@ struct Tally {
     bytes: u64,
     deleted: u64,
     problems: u64,
+    /// Copies that shared their space already.
+    shared: u64,
 }
 
-fn group(out: &mut impl Write, g: &[Item], a: &Args, keep_in: &[PathBuf], t: &mut Tally) -> io::Result<()> {
-    let stay = keep::choose(g, a.delete, keep_in);
+fn deciding(a: &Args) -> bool {
+    a.delete.is_some() || !a.keep_in.is_empty() || !a.delete_in.is_empty()
+}
+
+fn group(out: &mut impl Write, g: &[Item], a: &Args, places: (&[PathBuf], &[Place]), t: &mut Tally) -> io::Result<()> {
+    let stay = keep::choose(g, a.delete, places.0, places.1);
     writeln!(out, "\n{} copies, {} each", g.len(), human(g[0].stamp.size))?;
-    let deciding = a.delete.is_some() || !keep_in.is_empty();
     for (i, _) in g.iter().zip(&stay).filter(|(_, s)| **s) {
         for (n, p) in i.paths.iter().enumerate() {
-            let word = if n > 0 { "  same file" } else if deciding { "  keep" } else { "  copy" };
+            let word = if n > 0 { "  same file" } else if deciding(a) { "  keep" } else { "  copy" };
             writeln!(out, "{word:<16}{}", show(p))?;
         }
     }
@@ -190,16 +211,78 @@ fn group(out: &mut impl Write, g: &[Item], a: &Args, keep_in: &[PathBuf], t: &mu
     Ok(())
 }
 
+type Disks = std::collections::HashMap<u64, link::Can>;
+
+fn link_group(out: &mut impl Write, g: &[Item], a: &Args, disks: &Disks, t: &mut Tally) -> io::Result<()> {
+    // The oldest is the one the others are linked to, so its date survives.
+    let stay = keep::choose(g, Some(Rule::Newer), &[], &[]);
+    let k = stay.iter().position(|s| *s).unwrap_or(0);
+    let keep = &g[k];
+    let can = disks.get(&keep.stamp.dev).copied().unwrap_or(link::Can::Nothing);
+    let todo: Vec<&Item> =
+        g.iter().enumerate().filter(|(i, d)| *i != k && !link::shared(&keep.paths[0], &d.paths[0])).map(|x| x.1).collect();
+    t.shared += (g.len() - 1 - todo.len()) as u64;
+    if todo.is_empty() {
+        return Ok(());
+    }
+    // Copies that share space among themselves give it back only once.
+    let counts: Vec<bool> = (0..todo.len())
+        .map(|i| !todo[..i].iter().any(|e| link::shared(&e.paths[0], &todo[i].paths[0])))
+        .collect();
+    writeln!(out, "\n{} copies, {} each", todo.len() + 1, human(keep.stamp.size))?;
+    writeln!(out, "{:<26} {}", "  original", show(&keep.paths[0]))?;
+    for (d, counts) in todo.into_iter().zip(counts) {
+        let still = || unchanged(keep) && unchanged(d);
+        let word = if !a.go {
+            Ok(match can {
+                link::Can::Clone => "  would clone",
+                link::Can::HardLink => "  would hard link",
+                _ => "  would clone or hard link",
+            })
+        } else if !still() {
+            Err("changed since it was compared".to_string())
+        } else {
+            link::link(keep, d, can, &still).map(|how| match how {
+                link::Done::Cloned => "  cloned",
+                link::Done::HardLinked => "  hard linked",
+            })
+        };
+        for p in &d.paths {
+            match &word {
+                Ok(w) => writeln!(out, "{w:<26} {}", show(p))?,
+                Err(why) => writeln!(out, "{:<26} {} ({why})", "  left alone", show(p))?,
+            }
+        }
+        if word.is_ok() {
+            t.names += 1;
+            t.bytes += if counts { d.stamp.size } else { 0 };
+        } else {
+            t.problems += 1;
+        }
+    }
+    Ok(())
+}
+
 fn run(a: &Args) -> Result<bool, String> {
-    let deciding = a.delete.is_some() || !a.keep_in.is_empty();
-    if a.go && !deciding {
-        return Err("--go needs to know what to delete: add --delete or --keep-in".into());
+    if a.go && !deciding(a) && !a.link {
+        return Err("--go needs to know what to delete: add --delete, --delete-in, --keep-in or --link".into());
     }
     let filter = Filter::new(&a.kinds, &a.ext, a.regex.as_deref(), a.min_size, a.max_size.unwrap_or(u64::MAX))?;
     let mut roots = a.folders.iter().map(|p| real(p)).collect::<Result<Vec<_>, _>>()?;
     let keep_in = a.keep_in.iter().map(|p| real(p)).collect::<Result<Vec<_>, _>>()?;
     // Copies there can only be found if the folder is searched too.
     roots.extend(keep_in.iter().cloned());
+    let mut delete_in = Vec::new();
+    for p in &a.delete_in {
+        let text = p.to_string_lossy();
+        delete_in.push(if text.contains(std::path::is_separator) || text == "." || text == ".." {
+            let f = real(p)?;
+            roots.push(f.clone());
+            Place::Folder(f)
+        } else {
+            Place::Name(text.into_owned())
+        });
+    }
     roots.sort();
     roots.dedup_by(|b, a| b.starts_with(a));
     if let Some(n) = a.threads {
@@ -208,16 +291,40 @@ fn run(a: &Args) -> Result<bool, String> {
 
     let start = std::time::Instant::now();
     let say = |s: String| eprintln!("{s}");
+    if a.link {
+        // No use reading a disk where nothing can be done.
+        roots.retain(|r| {
+            let (can, fs) = link::can(r);
+            if can == link::Can::Nothing {
+                say(format!("{}: skipped, this disk ({fs}) cannot link files.", show(r)));
+            }
+            can != link::Can::Nothing
+        });
+        if roots.is_empty() {
+            return Ok(false);
+        }
+    }
     say("Reading folders...".into());
     let w = walk::walk(&roots, &filter, a.everything);
     say(format!("{} matching files.", w.files));
-    let found = find::find(w.same_size(), a.quick, a.cloud, &say);
+    let mut disks = Disks::new();
+    let mut usable = |dev: u64, p: &Path| {
+        let can = link::can(p).0;
+        disks.insert(dev, can);
+        can != link::Can::Nothing
+    };
+    let usable: Option<&mut dyn FnMut(u64, &Path) -> bool> = if a.link { Some(&mut usable) } else { None };
+    let found = find::find(w.same_size(), a.quick, a.cloud, usable, &say);
 
     let mut out = BufWriter::new(io::stdout().lock());
     let mut t = Tally::default();
     let mut report = || -> io::Result<()> {
         for g in &found.groups {
-            group(&mut out, g, a, &keep_in, &mut t)?;
+            if a.link {
+                link_group(&mut out, g, a, &disks, &mut t)?;
+            } else {
+                group(&mut out, g, a, (&keep_in, &delete_in), &mut t)?;
+            }
             if a.go {
                 out.flush()?; // what was done must be on record even if stopped
             }
@@ -237,7 +344,16 @@ fn run(a: &Args) -> Result<bool, String> {
         human(bytes),
         start.elapsed().as_secs_f64()
     ));
-    if a.go {
+    if a.link {
+        if t.shared > 0 {
+            say(format!("{} of them share their space already.", t.shared));
+        }
+        say(if a.go {
+            format!("Linked {} files, {} freed.", t.names, human(t.bytes))
+        } else {
+            format!("Would link {} files and free {}. Nothing was changed; add --go to do it.", t.names, human(t.bytes))
+        });
+    } else if a.go {
         say(format!("Removed {} files, {}.", t.names, human(t.bytes)));
         if t.names > t.deleted {
             say("The space comes back when you empty the Trash.".into());
@@ -245,12 +361,13 @@ fn run(a: &Args) -> Result<bool, String> {
         if t.deleted > 0 {
             say(format!("{} were deleted for good, because their disk has no Trash.", t.deleted));
         }
-    } else if deciding {
+    } else if deciding(a) {
         say(format!("Would remove {} files, {}. Nothing was changed; add --go to do it.", t.names, human(t.bytes)));
     }
     for (n, what) in [
         (t.problems, "files left alone, see the list"),
         (w.skipped, "folders skipped (apps, libraries, system folders, Trash; see --everything)"),
+        (found.unusable, "files skipped because their disk cannot link"),
         (found.cloud, "files skipped because they are only in the cloud (see --cloud)"),
         (w.unreadable, "folders could not be read"),
         (found.unreadable, "files could not be read"),

@@ -89,6 +89,45 @@ fn preview_changes_nothing_and_go_needs_a_rule() {
     assert_eq!(t.run(&["--go"]).1, 2);
 }
 
+#[test]
+fn delete_in_picks_the_backup() {
+    let t = Tree::new("deletein");
+    t.put("z/a/very/long/path/song", b"hello");
+    t.put(".sync/BAK/1/song", b"hello");
+    let (out, code) = t.run(&["--delete-in", ".sync"]);
+    let line = out.lines().find(|l| l.contains("would delete")).unwrap_or_default();
+    assert!(code == 0 && line.contains(".sync") && out.matches("would delete").count() == 1, "{out}");
+}
+
+#[test]
+fn link_keeps_every_file() {
+    let t = Tree::new("link");
+    t.put("a", &big(3));
+    t.put("sub/b", &big(3));
+    t.put("sub/c", &big(4));
+    fs::hard_link(t.0.join("sub/b"), t.0.join("sub/b2")).unwrap();
+    let time = |p: &str| fs::metadata(t.0.join(p)).unwrap().modified().unwrap();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::File::options().write(true).open(t.0.join("a")).unwrap().set_modified(when).unwrap();
+    let b_time = time("sub/b");
+    let (out, code) = t.run(&["--link"]);
+    assert!(code == 0 && out.contains("would ") && time("sub/b") == b_time, "{out}");
+    let (out, code) = t.run(&["--link", "--go"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fs::read_dir(t.0.join("sub")).unwrap().count(), 3, "a temporary file was left");
+    for p in ["a", "sub/b", "sub/b2"] {
+        assert!(fs::read(t.0.join(p)).unwrap() == big(3), "{p}");
+    }
+    assert!(fs::read(t.0.join("sub/c")).unwrap() == big(4));
+    let cloned = out.contains("  cloned");
+    assert!(cloned || out.contains("  hard linked"), "{out}");
+    assert_eq!(time("sub/b"), if cloned { b_time } else { when });
+    assert_eq!(t.run(&["--link"]).0, "", "the second run should find nothing to do");
+    fs::write(t.0.join("sub/b"), b"new").unwrap();
+    assert_eq!(fs::read(t.0.join("sub/b2")).unwrap(), b"new");
+    assert_eq!(fs::read(t.0.join("a")).unwrap() == big(3), cloned);
+}
+
 // Elsewhere this would fill the real Trash of whoever runs the tests.
 #[test]
 #[cfg(target_os = "linux")]

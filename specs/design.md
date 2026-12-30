@@ -22,6 +22,20 @@ Only the content is compared. Finder tags, comments and other extra details of a
 
 On APFS, copies made in Finder already share their space, so removing one may free less than the program says.
 
+## Linking (`src/link.rs`)
+
+`--link` compares files only with others on the same disk, so a file with no match there is never opened. The oldest copy is the one the others are linked to.
+
+- **What a disk can do:** macOS and Windows say so themselves. Linux goes by the kind of file system; for XFS and unknown ones it tries a clone and falls back to a hard link if the disk does not support it.
+- **Clone on Linux:** `FIDEDUPERANGE`. The kernel compares the bytes itself, and the file stays the same file with its dates, permissions and names.
+- **Clone on macOS:** `clonefile` under a temporary name, then the replaced copy's own dates (changed and created), permissions and tags are put on it, then one rename into place. Files macOS keeps compressed are left alone.
+- **Clone on Windows (ReFS):** block cloning into a temporary file, which is compared with the original before `ReplaceFileW` puts it in place.
+- **Hard link:** a link under a temporary name, then one rename. Files whose owner or permissions differ are left alone, because a hard link has only one set and joining them could change who may read a file. The names all get the oldest copy's date.
+- Files with another name outside the search are left alone when they would have to be replaced: no space would come back.
+- Copies that share their space already (or take none, as tiny Btrfs files do) are recognized (clone number on macOS, place on disk on Linux) and not counted. Not on Windows yet.
+- Stopping the program at the wrong instant can leave a hidden `.f2d2-NUMBER.tmp` beside a file. It is safe to delete.
+- Btrfs subvolumes and APFS volumes count as separate disks.
+
 ## The Trash (`src/trash.rs`)
 
 Our own code, because the Rust `trash` library is marked unmaintained. macOS: `NSFileManager`. Linux: the freedesktop.org rules, the home Trash or one at the top of the file's disk. Windows: `IFileOperation`; whether the file was recycled or deleted for good is told by counting the Recycle Bin before and after.
@@ -41,4 +55,4 @@ In the last one, reading the folders took 0.4 s and opening 154,370 files for sa
 
 ## Tested
 
-`cargo test` on macOS and on Linux (Debian VM), including the Linux Trash. By hand on macOS: the Trash on the built-in disk and on an exFAT disk image. **Windows: it compiles, but has never been run** (Dec 30, 2026). Not tried: network folders, a disk with no Trash.
+`cargo test` on macOS and on Linux (Debian VM), including the Linux Trash. By hand on macOS: the Trash on the built-in disk and on an exFAT disk image. `--link` on disk images, comparing the content and the used space before and after: clones on APFS, Btrfs and XFS; hard links on ext4, HFS+ and XFS made without clone support; exFAT skipped. **Windows: it compiles, but has never been run**, `--link` included (Dec 30, 2026). Not tried: network folders, a disk with no Trash.
