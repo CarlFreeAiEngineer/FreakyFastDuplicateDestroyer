@@ -1,0 +1,58 @@
+# Tests on real Mac, Linux and Windows machines, on every kind of disk they can
+# make, and builds the Linux and Windows downloads.
+name: test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  F2D2_TEST_TRASH: 1 # these machines have no Trash worth protecting
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+        env: { F2D2_EXPECT: cloned }
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo test
+        env: { F2D2_EXPECT: hard linked }
+      - name: Btrfs, XFS with and without clones
+        run: |
+          sudo apt-get install -y btrfs-progs xfsprogs musl-tools >/dev/null
+          try() { # name, what --link must do, how to make the disk
+            truncate -s 500M /tmp/$1.img; "${@:3}" /tmp/$1.img >/dev/null
+            mkdir /tmp/$1; sudo mount -o loop /tmp/$1.img /tmp/$1; sudo chown $USER /tmp/$1
+            TMPDIR=/tmp/$1 F2D2_EXPECT="$2" cargo test --test cli
+          }
+          try btrfs cloned mkfs.btrfs
+          try xfs cloned mkfs.xfs -m reflink=1
+          try oldxfs "hard linked" mkfs.xfs -m reflink=0
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: target/x86_64-unknown-linux-musl/release/f2d2 }
+
+  windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static # needs no Microsoft runtime installed
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+        env: { F2D2_EXPECT: hard linked }
+      - name: ReFS
+        run: |
+          $f = "$env:RUNNER_TEMP\refs.vhdx"
+          "create vdisk file=`"$f`" maximum=8000 type=expandable","attach vdisk","create partition primary","assign letter=R" | Set-Content dp.txt
+          diskpart /s dp.txt
+          Format-Volume -DriveLetter R -FileSystem ReFS -Force -Confirm:$false
+          mkdir R:\t | Out-Null
+          $env:TMP = "R:\t"; $env:TEMP = "R:\t"; $env:F2D2_EXPECT = "cloned"
+          cargo test --test cli
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: target/release/f2d2.exe }

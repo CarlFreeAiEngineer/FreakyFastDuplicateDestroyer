@@ -120,12 +120,30 @@ fn link_keeps_every_file() {
     }
     assert!(fs::read(t.0.join("sub/c")).unwrap() == big(4));
     let cloned = out.contains("  cloned");
+    if let Ok(want) = std::env::var("F2D2_EXPECT") {
+        assert!(out.contains(&format!("  {want}")), "this disk should have {want} them: {out}");
+    }
     assert!(cloned || out.contains("  hard linked"), "{out}");
     assert_eq!(time("sub/b"), if cloned { b_time } else { when });
     assert_eq!(t.run(&["--link"]).0, "", "the second run should find nothing to do");
     fs::write(t.0.join("sub/b"), b"new").unwrap();
     assert_eq!(fs::read(t.0.join("sub/b2")).unwrap(), b"new");
     assert_eq!(fs::read(t.0.join("a")).unwrap() == big(3), cloned);
+}
+
+// Uses the real Trash, so it runs only where that is asked for.
+#[test]
+fn go_with_the_real_trash() {
+    if std::env::var_os("F2D2_TEST_TRASH").is_none() {
+        return;
+    }
+    let t = Tree::new("realtrash");
+    t.put("x.txt", b"hello");
+    t.put("longer name/x.txt", b"hello");
+    let (out, code) = t.run(&["--delete", "longer-path", "--go"]);
+    println!("{out}");
+    assert!(code == 0 && t.has("x.txt") && !t.has("longer name/x.txt"), "{out}");
+    assert!(out.contains("  trashed") || out.contains("  deleted"), "{out}");
 }
 
 // Elsewhere this would fill the real Trash of whoever runs the tests.

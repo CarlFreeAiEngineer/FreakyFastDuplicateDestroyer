@@ -1,6 +1,6 @@
 # F2D2: Freaky Fast Duplicate Destroyer
 
-Finds files with the same content, wherever they are and whatever they are called, and moves the extra copies to the Trash, or keeps them all and makes them share their space. For macOS, Windows and Linux, written in Rust. The sister project of [FreakyFastFileFinder](https://github.com/freeideas/FreakyFastFileFinder) (F4), whose fast folder readers it uses.
+Finds files with the same content, wherever they are and whatever they are called, and moves the extra copies to the Trash, or keeps them all and makes them share their space. For macOS, Windows and Linux, written in Rust. The sister project of [FreakyFastFileFinder](https://github.com/CarlFreeAiEngineer/FreakyFastFileFinder) (F4), whose fast folder readers it uses.
 
 It is a command for now. A page with buttons, like F4's, comes next.
 
