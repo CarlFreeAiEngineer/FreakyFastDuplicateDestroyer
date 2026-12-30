@@ -459,6 +459,10 @@ mod sys {
                 return None;
             }
             out.extend(b[2..2 + 2 * n].chunks(2).map(|c| (c[0], c[1])));
+            // A negative place: a hole, or data Windows has not written out yet.
+            if out.iter().any(|&(_, place)| place < 0) {
+                return None;
+            }
             start = b[2 * n];
             if !more {
                 return Some(out);
