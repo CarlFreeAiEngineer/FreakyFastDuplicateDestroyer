@@ -406,6 +406,13 @@ mod sys {
         Ok(v)
     }
 
+    /// The size of the pieces the disk hands out.
+    fn cluster(p: &Path) -> io::Result<u64> {
+        let (mut per, mut sector, mut a, mut b) = (0u32, 0u32, 0u32, 0u32);
+        ok(unsafe { GetDiskFreeSpaceW(volume(p)?.as_ptr(), &mut per, &mut sector, &mut a, &mut b) })?;
+        Ok((per as u64 * sector as u64).max(1))
+    }
+
     pub fn can(p: &Path) -> (Can, String) {
         const BLOCK_REFCOUNTING: u32 = 0x0800_0000;
         const HARD_LINKS: u32 = 0x0040_0000;
@@ -429,13 +436,15 @@ mod sys {
         (can, String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(64)]))
     }
 
-    /// Where the file sits on the disk: (end of piece in file, place on disk).
-    /// None for a tiny file, which is kept with its name.
-    fn places(p: &Path) -> Option<Vec<(i64, i64)>> {
+    /// Where the file sits on the disk: (first cluster in the file, place on
+    /// disk, clusters). None for a tiny file, which is kept with its name.
+    fn places(p: &Path) -> Option<Vec<(i64, i64, i64)>> {
         const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
         const ERROR_MORE_DATA: i32 = 234;
         let f = File::open(p).ok()?;
-        let mut out = Vec::new();
+        // Space set aside past the end of the file does not count.
+        let used = f.metadata().ok()?.len().div_ceil(cluster(p).ok()?) as i64;
+        let mut out: Vec<(i64, i64, i64)> = Vec::new();
         let mut start = 0i64;
         loop {
             // How many pieces, the first cluster, then the pieces.
@@ -458,10 +467,20 @@ mod sys {
             if (r.is_err() && !more) || n == 0 {
                 return None;
             }
-            out.extend(b[2..2 + 2 * n].chunks(2).map(|c| (c[0], c[1])));
-            // A negative place: a hole, or data Windows has not written out yet.
-            if out.iter().any(|&(_, place)| place < 0) {
-                return None;
+            let mut at = b[1];
+            for c in b[2..2 + 2 * n].chunks(2) {
+                let (end, place) = (c[0].min(used), c[1]);
+                if at < end {
+                    // A hole, or data Windows has not written out yet.
+                    if place < 0 {
+                        return None;
+                    }
+                    match out.last_mut() {
+                        Some(l) if l.0 + l.2 == at && l.1 + l.2 == place => l.2 += end - at,
+                        _ => out.push((at, place, end - at)),
+                    }
+                }
+                at = c[0];
             }
             start = b[2 * n];
             if !more {
@@ -487,9 +506,7 @@ mod sys {
             to: i64,
             bytes: i64,
         }
-        let (mut per, mut sector, mut a, mut b) = (0u32, 0u32, 0u32, 0u32);
-        ok(unsafe { GetDiskFreeSpaceW(volume(from)?.as_ptr(), &mut per, &mut sector, &mut a, &mut b) })?;
-        let cluster = (per as u64 * sector as u64).max(1);
+        let cluster = cluster(from)?;
         // Nobody may write to the source meanwhile.
         let mut src = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(from)?;
         let size = src.metadata()?.len();
@@ -514,6 +531,7 @@ mod sys {
             })?;
             at += n;
         }
+        dst.sync_all()?;
         // Trust, but check: the old file is about to go.
         let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
         let mut left = size;
