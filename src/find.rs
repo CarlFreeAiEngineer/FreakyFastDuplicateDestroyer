@@ -202,6 +202,7 @@ pub fn find(
     // Ask the disk again, and put hard links together as one file.
     let metas: Vec<_> = paths.into_par_iter().filter_map(|p| meta(&p).map(|m| (p, m))).collect();
     let mut files: HashMap<(u64, u64), Item> = HashMap::new();
+    let mut alone: Vec<Item> = Vec::new();
     for (p, m) in metas {
         if let Some(ask) = usable.as_mut()
             && !*disks.entry(m.stamp.dev).or_insert_with(|| ask(m.stamp.dev, &p))
@@ -213,17 +214,26 @@ pub fn find(
             skipped_cloud += 1;
             continue;
         }
-        files
-            .entry((m.stamp.dev, m.stamp.ino))
-            .or_insert_with(|| Item { paths: Vec::new(), stamp: m.stamp, links: m.links })
-            .paths
-            .push(p);
+        use std::collections::hash_map::Entry;
+        let item = Item { paths: vec![p], stamp: m.stamp, links: m.links };
+        match files.entry((m.stamp.dev, m.stamp.ino)) {
+            // Some disks (exFAT, FAT, network) have no real file numbers, so
+            // the same number alone does not make two names one file.
+            _ if m.stamp.ino == 0 => alone.push(item),
+            Entry::Vacant(e) => {
+                e.insert(item);
+            }
+            Entry::Occupied(e) if e.get().stamp != m.stamp => alone.push(item),
+            Entry::Occupied(mut e) if m.links > 1 => e.get_mut().paths.extend(item.paths),
+            // One name, seen twice by different routes: once is enough.
+            Entry::Occupied(_) => {}
+        }
     }
     let mut count: HashMap<(u64, u64), u32> = HashMap::new();
-    for it in files.values() {
+    for it in files.values().chain(&alone) {
         *count.entry((disk(it), it.stamp.size)).or_default() += 1;
     }
-    let mut items: Vec<Item> = files.into_values().filter(|it| count[&(disk(it), it.stamp.size)] > 1).collect();
+    let mut items: Vec<Item> = files.into_values().chain(alone).filter(|it| count[&(disk(it), it.stamp.size)] > 1).collect();
     for it in &mut items {
         it.paths.sort();
     }

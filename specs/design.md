@@ -12,6 +12,7 @@ F4's saved index is not used: it can be out of date, it would tie this program t
 ## What protects your files
 
 - Hard links (several names for one file) count as one file. They are kept or removed together, and the space is counted only when the last name goes.
+- exFAT, FAT and some network disks have no real file numbers. Two names are taken for one file only if the disk says the file has several names and size and date agree too.
 - Just before a file goes, it and the copy that stays are checked again: same file number, size and date as when they were compared. If not, it is left alone.
 - Two "different" disks showing the same file number and date are taken for one disk reached two ways (a network folder mounted twice), and the file is left alone.
 - `src/skip.rs` lists the folders left out. `._name` files (where macOS keeps extra details of `name` on exFAT, FAT and network disks), `.DS_Store`, `Thumbs.db` and `desktop.ini` are never touched, even with `--everything`.
