@@ -429,9 +429,45 @@ mod sys {
         (can, String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(64)]))
     }
 
-    /// Not looked up on Windows yet, so clones made before are made again.
-    pub fn shared(_a: &Path, _b: &Path) -> Option<bool> {
-        None
+    /// Where the file sits on the disk: (end of piece in file, place on disk).
+    /// None for a tiny file, which is kept with its name.
+    fn places(p: &Path) -> Option<Vec<(i64, i64)>> {
+        const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+        const ERROR_MORE_DATA: i32 = 234;
+        let f = File::open(p).ok()?;
+        let mut out = Vec::new();
+        let mut start = 0i64;
+        loop {
+            // How many pieces, the first cluster, then the pieces.
+            let mut b = [0i64; 2 + 2 * 512];
+            let mut got = 0;
+            let r = ok(unsafe {
+                DeviceIoControl(
+                    f.as_raw_handle(),
+                    FSCTL_GET_RETRIEVAL_POINTERS,
+                    &start as *const _ as *const c_void,
+                    8,
+                    b.as_mut_ptr() as *mut c_void,
+                    size_of_val(&b) as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            });
+            let more = matches!(&r, Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA));
+            let n = (b[0] as u32 as usize).min(512);
+            if (r.is_err() && !more) || n == 0 {
+                return None;
+            }
+            out.extend(b[2..2 + 2 * n].chunks(2).map(|c| (c[0], c[1])));
+            start = b[2 * n];
+            if !more {
+                return Some(out);
+            }
+        }
+    }
+
+    pub fn shared(a: &Path, b: &Path) -> Option<bool> {
+        Some(places(a)? == places(b)?)
     }
 
     pub fn clone_in_place(_from: &Path, _to: &Path, _size: u64) -> Option<io::Result<()>> {

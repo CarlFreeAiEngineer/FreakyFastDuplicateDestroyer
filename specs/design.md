@@ -32,7 +32,7 @@ On APFS, copies made in Finder already share their space, so removing one may fr
 - **Clone on Windows (ReFS):** block cloning into a temporary file, which is compared with the original before `ReplaceFileW` puts it in place.
 - **Hard link:** a link under a temporary name, then one rename. Files whose owner or permissions differ are left alone, because a hard link has only one set and joining them could change who may read a file. The names all get the oldest copy's date.
 - Files with another name outside the search are left alone when they would have to be replaced: no space would come back.
-- Copies that share their space already (or take none, as tiny Btrfs files do) are recognized (clone number on macOS, place on disk on Linux) and not counted. Not on Windows yet.
+- Copies that share their space already (or take none, as tiny Btrfs files do) are recognized (clone number on macOS, place on disk on Linux and Windows) and not counted.
 - Stopping the program at the wrong instant can leave a hidden `.f2d2-NUMBER.tmp` beside a file. It is safe to delete.
 - Btrfs subvolumes and APFS volumes count as separate disks.
 
@@ -55,4 +55,12 @@ In the last one, reading the folders took 0.4 s and opening 154,370 files for sa
 
 ## Tested
 
-`cargo test` on macOS and on Linux (Debian VM), including the Linux Trash. By hand on macOS: the Trash on the built-in disk and on an exFAT disk image. `--link` on disk images, comparing the content and the used space before and after: clones on APFS, Btrfs and XFS; hard links on ext4, HFS+ and XFS made without clone support; exFAT skipped. **Windows: it compiles, but has never been run**, `--link` included (Dec 30, 2026). Not tried: network folders, a disk with no Trash.
+Every push runs `cargo test` on real Mac, Linux and Windows machines (`.github/workflows/test.yml`), including moving files to the Trash, and `--link` on APFS, ext4, Btrfs, XFS with and without clone support, NTFS and ReFS. The ReFS disk is a disk image on Windows Server.
+
+By hand on macOS: the Trash on an exFAT disk image, hard links on HFS+, and that exFAT is skipped by `--link`.
+
+Not tried: network folders, a disk with no Trash, and Windows on a personal computer (only on the test machines).
+
+## Downloads
+
+The Linux program (built with musl, so it needs nothing installed) and the Windows one come from that same test run, so what is offered is what was tested. The Mac one is built for Intel and Apple chips by `uv run tools/mac_release.py`, signed and checked by Apple. All three are served from FreakyFastFileFinder.com/files/.

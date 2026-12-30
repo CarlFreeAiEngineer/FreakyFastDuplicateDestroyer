@@ -11,7 +11,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test
+      - run: cargo test -- --nocapture
         env: { F2D2_EXPECT: cloned }
 
   linux:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add x86_64-unknown-linux-musl
-      - run: cargo test
+      - run: cargo test -- --nocapture
         env: { F2D2_EXPECT: hard linked }
       - name: Btrfs, XFS with and without clones
         run: |
@@ -42,7 +42,7 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static # needs no Microsoft runtime installed
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test
+      - run: cargo test -- --nocapture
         env: { F2D2_EXPECT: hard linked }
       - name: ReFS
         run: |
