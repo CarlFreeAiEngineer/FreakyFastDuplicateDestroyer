@@ -56,9 +56,3 @@ jobs:
           mkdir R:\t | Out-Null
           $env:TMP = "R:\t"; $env:TEMP = "R:\t"; $env:F2D2_EXPECT = "cloned"
           cargo test --test cli
-          $bad = $LASTEXITCODE
-          if ($bad) { # show where a file and its clone sit
-            1..90000 | Set-Content R:\t\p; Copy-Item R:\t\p R:\t\q
-            target\debug\f2d2 R:\t --link --go
-            fsutil file queryextents R:\t\p; fsutil file queryextents R:\t\q; exit $bad
-          }

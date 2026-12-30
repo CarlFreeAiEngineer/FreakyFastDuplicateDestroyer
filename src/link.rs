@@ -442,8 +442,9 @@ mod sys {
         const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
         const ERROR_MORE_DATA: i32 = 234;
         let f = File::open(p).ok()?;
-        // Space set aside past the end of the file does not count.
-        let used = f.metadata().ok()?.len().div_ceil(cluster(p).ok()?) as i64;
+        // Whole clusters only: Windows gives each clone a last, partly filled
+        // cluster of its own, and may set space aside past the end.
+        let used = (f.metadata().ok()?.len() / cluster(p).ok()?) as i64;
         let mut out: Vec<(i64, i64, i64)> = Vec::new();
         let mut start = 0i64;
         loop {
@@ -484,7 +485,7 @@ mod sys {
             }
             start = b[2 * n];
             if !more {
-                return Some(out);
+                return (!out.is_empty()).then_some(out);
             }
         }
     }
